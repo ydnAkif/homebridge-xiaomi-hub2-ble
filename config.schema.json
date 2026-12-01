@@ -91,6 +91,12 @@
         "format": "password",
         "required": true
       },
+      "passToken": {
+        "title": "Pass Token (optional)",
+        "type": "string",
+        "format": "password",
+        "description": "Long-lived token from QR login. When set, an expired session is renewed automatically without a new QR login."
+      },
       "pollInterval": {
         "title": "Poll Interval (seconds)",
         "type": "integer",

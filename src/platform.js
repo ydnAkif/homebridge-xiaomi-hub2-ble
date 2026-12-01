@@ -1,7 +1,11 @@
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const XiaomiCloud = require('./xiaomiCloud');
 
 const PLUGIN_NAME = 'homebridge-xiaomi-hub2-ble';
 const PLATFORM_NAME = 'XiaomiHub2BLE';
+const SESSION_FILE = 'xiaomi-hub2-ble-session.json';
 
 let Service;
 let Characteristic;
@@ -52,11 +56,16 @@ class XiaomiHub2BLEPlatform {
       30,
     );
 
+    const session = this.loadRenewedSession();
+
     this.cloud = new XiaomiCloud({
       country: this.config.country || 'tw',
       userId: this.config.userId,
-      ssecurity: this.config.ssecurity,
-      serviceToken: this.config.serviceToken,
+      ssecurity: session?.ssecurity || this.config.ssecurity,
+      serviceToken: session?.serviceToken || this.config.serviceToken,
+      passToken: session?.passToken || this.config.passToken,
+      deviceId: session?.deviceId,
+      onSessionRenewed: (renewed) => this.saveRenewedSession(renewed),
       requestTimeout: this.config.requestTimeout,
       requestRetries: this.config.requestRetries,
       retryDelay: this.config.retryDelay,
@@ -205,13 +214,59 @@ class XiaomiHub2BLEPlatform {
 
   sanitizeLogMessage(message) {
     let result = String(message || 'Unknown error');
-    const secrets = [this.config.userId, this.config.ssecurity, this.config.serviceToken].filter(Boolean);
+    const secrets = [this.config.userId, this.config.ssecurity, this.config.serviceToken, this.config.passToken].filter(Boolean);
 
     for (const secret of secrets) {
       result = result.split(String(secret)).join('[REDACTED]');
     }
 
-    return result;
+    return this.cloud && typeof this.cloud.redactSensitive === 'function' ? this.cloud.redactSensitive(result) : result;
+  }
+
+  sessionFilePath() {
+    const storagePath = this.api?.user && typeof this.api.user.storagePath === 'function' ? this.api.user.storagePath() : null;
+    return storagePath ? path.join(storagePath, SESSION_FILE) : null;
+  }
+
+  // Ties a saved session to the credentials in config.json. After a new QR login
+  // the config changes, the fingerprint no longer matches and the old file is ignored.
+  configFingerprint() {
+    return crypto
+      .createHash('sha256')
+      .update([this.config.userId, this.config.serviceToken, this.config.passToken].map((v) => String(v || '')).join('\n'))
+      .digest('hex');
+  }
+
+  loadRenewedSession() {
+    const file = this.sessionFilePath();
+    if (!file || !this.config.passToken) return null;
+    try {
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (
+        saved &&
+        saved.fingerprint === this.configFingerprint() &&
+        String(saved.userId) === String(this.config.userId) &&
+        saved.ssecurity && saved.serviceToken && saved.passToken
+      ) {
+        this.log.info('Using the automatically renewed Xiaomi Cloud session.');
+        return saved;
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') {
+        this.log.warn('Saved Xiaomi session could not be read; using config credentials.');
+      }
+    }
+    return null;
+  }
+
+  saveRenewedSession(renewed) {
+    const file = this.sessionFilePath();
+    if (!file) return;
+    const tmp = `${file}.tmp`;
+    const body = JSON.stringify({ ...renewed, fingerprint: this.configFingerprint(), renewedAt: new Date().toISOString() });
+    fs.writeFileSync(tmp, body, { mode: 0o600 });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, file);
   }
 
   scheduleNextUpdate(nextPollInterval) {

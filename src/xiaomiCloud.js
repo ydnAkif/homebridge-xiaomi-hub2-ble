@@ -23,6 +23,11 @@ class XiaomiCloud {
     this.retryDelay = boundedNumber(options.retryDelay, 1000, 0, 60000, true);
     this.readingTimes = new Map();
     this.authError = null;
+    this.passToken = options.passToken || null;
+    this.deviceId = options.deviceId || crypto.randomBytes(8).toString('hex').toUpperCase();
+    this.onSessionRenewed = typeof options.onSessionRenewed === 'function' ? options.onSessionRenewed : null;
+    this.renewPromise = null;
+    this.oldSecrets = [];
   }
 
   redactSensitive(value) {
@@ -31,7 +36,7 @@ class XiaomiCloud {
     }
 
     let text = String(value);
-    const secrets = [this.userId, this.ssecurity, this.serviceToken].filter(Boolean);
+    const secrets = [this.userId, this.ssecurity, this.serviceToken, this.passToken, ...this.oldSecrets].filter(Boolean);
 
     for (const secret of secrets) {
       text = text.split(String(secret)).join('[REDACTED]');
@@ -101,8 +106,11 @@ class XiaomiCloud {
         const status = error?.response?.status;
         const message = error?.response?.data?.message;
         if (status === 401 || status === 403 || message === 'SERVICETOKEN_EXPIRED') {
-          this.authError = Object.assign(new Error('Xiaomi Cloud session expired or rejected. Renew the session using QR login, update the credentials and restart this child bridge.'), { code: 'XIAOMI_AUTH_REQUIRED' });
-          throw this.authError;
+          if (this.passToken) {
+            // Not latched: request() renews the session with passToken and retries once.
+            throw Object.assign(new Error('Xiaomi Cloud session expired.'), { code: 'XIAOMI_SESSION_EXPIRED' });
+          }
+          throw this.latchAuthError('Xiaomi Cloud session expired or rejected. Renew the session using QR login, update the credentials and restart this child bridge.');
         }
         lastError = error;
 
@@ -237,7 +245,140 @@ class XiaomiCloud {
     return fields;
   }
 
+  latchAuthError(message) {
+    this.authError = Object.assign(new Error(message), { code: 'XIAOMI_AUTH_REQUIRED' });
+    return this.authError;
+  }
+
+  parseAccountJson(text) {
+    const body = String(text || '').replace(/^&&&START&&&/, '');
+    try {
+      return JSON.parse(body);
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  cookieValue(headers, name) {
+    const raw = headers?.['set-cookie'];
+    const cookies = Array.isArray(raw) ? raw : raw ? [raw] : [];
+    for (const cookie of cookies) {
+      const match = new RegExp(`(?:^|;\\s*)${name}=([^;]+)`).exec(cookie);
+      if (match && match[1] && match[1] !== 'EXPIRED') {
+        return match[1];
+      }
+    }
+    return null;
+  }
+
+  async renewSession() {
+    if (this.authError) throw this.authError;
+    if (!this.renewPromise) {
+      this.renewPromise = this.performRenewal().finally(() => {
+        this.renewPromise = null;
+      });
+    }
+    return this.renewPromise;
+  }
+
+  async performRenewal() {
+    const accountHeaders = {
+      'User-Agent': 'Android-7.1.1-1.0.0-ONEPLUS A3010-136-ABCDABCDABCDABCD APP/xiaomi.smarthome APPV/62830',
+      Accept: '*/*',
+    };
+    const requestOptions = {
+      timeout: this.requestTimeout,
+      maxRedirects: 0,
+      responseType: 'text',
+      transformResponse: (data) => data,
+      validateStatus: (status) => status >= 200 && status < 400,
+    };
+
+    let login;
+    try {
+      login = await axios.get('https://account.xiaomi.com/pass/serviceLogin', {
+        ...requestOptions,
+        params: { sid: 'xiaomiio', _json: 'true' },
+        headers: {
+          ...accountHeaders,
+          Cookie: `userId=${this.userId}; passToken=${this.passToken}; deviceId=${this.deviceId}; sdkVersion=3.8.6`,
+        },
+      });
+    } catch (error) {
+      // Network trouble is not an auth failure: keep passToken and try again next cycle.
+      throw new Error(this.redactSensitive(`Xiaomi session renewal failed: ${this.formatRequestError(error)}`));
+    }
+
+    const data = this.parseAccountJson(login.data);
+    if (!data || data.code !== 0 || !data.ssecurity || !data.location) {
+      throw this.latchAuthError('Xiaomi passToken was rejected, so the session could not be renewed automatically. Renew the session using QR login, update the credentials and restart this child bridge.');
+    }
+
+    // The location is already signed (_ssign) and single-use; adding clientSign makes STS withhold the token.
+    let sts;
+    try {
+      sts = await axios.get(data.location, { ...requestOptions, headers: accountHeaders });
+    } catch (error) {
+      throw new Error(this.redactSensitive(`Xiaomi session renewal failed: ${this.formatRequestError(error)}`));
+    }
+
+    const serviceToken = this.cookieValue(sts.headers, 'serviceToken');
+    if (!serviceToken) {
+      throw this.latchAuthError('Xiaomi did not return a new service token, so the session could not be renewed automatically. Renew the session using QR login, update the credentials and restart this child bridge.');
+    }
+
+    this.oldSecrets.push(this.ssecurity, this.serviceToken);
+    this.ssecurity = data.ssecurity;
+    this.serviceToken = serviceToken;
+    const rotatedPassToken = this.cookieValue(login.headers, 'passToken') || data.passToken;
+    if (rotatedPassToken && rotatedPassToken !== this.passToken) {
+      this.oldSecrets.push(this.passToken);
+      this.passToken = rotatedPassToken;
+    }
+    this.oldSecrets = this.oldSecrets.filter(Boolean).slice(-12);
+
+    if (this.log && typeof this.log.info === 'function') {
+      this.log.info('Xiaomi Cloud session renewed automatically.');
+    }
+    if (this.onSessionRenewed) {
+      try {
+        await this.onSessionRenewed({
+          userId: this.userId,
+          ssecurity: this.ssecurity,
+          serviceToken: this.serviceToken,
+          passToken: this.passToken,
+          deviceId: this.deviceId,
+        });
+      } catch (error) {
+        if (this.log && typeof this.log.warn === 'function') {
+          this.log.warn(this.redactSensitive(`Renewed Xiaomi session could not be saved: ${error.message || error}`));
+        }
+      }
+    }
+  }
+
   async request(path, params) {
+    const tokenUsed = this.serviceToken;
+    try {
+      return await this.requestOnce(path, params);
+    } catch (error) {
+      if (error.code !== 'XIAOMI_SESSION_EXPIRED') throw error;
+      // A parallel request may already have renewed the session; then just retry.
+      if (this.serviceToken === tokenUsed) {
+        await this.renewSession();
+      }
+      try {
+        return await this.requestOnce(path, params);
+      } catch (retryError) {
+        if (retryError.code === 'XIAOMI_SESSION_EXPIRED') {
+          throw this.latchAuthError('Xiaomi Cloud rejected a freshly renewed session. Renew the session using QR login, update the credentials and restart this child bridge.');
+        }
+        throw retryError;
+      }
+    }
+  }
+
+  async requestOnce(path, params) {
     const url = this.apiUrl(path);
     const nonce = this.generateNonce();
     const signedNonce = this.signedNonce(nonce);

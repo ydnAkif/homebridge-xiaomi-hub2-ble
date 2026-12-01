@@ -280,3 +280,12 @@ credentials still stop all cloud polling until renewed. Battery data is retained
 context across restarts. Existing accessory UUIDs, room assignments and HomeKit pairings are preserved.
 
 No new configuration is required. Deploy and restart only this child bridge.
+
+## Automatic session renewal (0.1.4-ydnakif.2)
+
+Add the optional `passToken` from QR login next to `serviceToken`. When Xiaomi rejects the
+session, the plugin renews it with `passToken`, retries the request once and stores the new
+session in `xiaomi-hub2-ble-session.json` (mode 600) in the Homebridge storage directory.
+The saved session is used only while `userId`, `serviceToken` and `passToken` in config.json are
+unchanged; after a new QR login the config values win. Network errors during renewal are retried
+on the next poll. If Xiaomi rejects the `passToken` itself, polling stops with the usual QR login message.
