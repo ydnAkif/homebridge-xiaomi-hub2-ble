@@ -396,3 +396,32 @@ test('unchanged battery values with repeated 12-hour reports remain valid', asyn
     assert.equal(f.platform.getBatteryLevel('123'), 100);
   }
 });
+
+test('renewed session is saved privately and reused only while config credentials are unchanged', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub2-'));
+  const make = (config) => {
+    const f = createPlatformFixture(config);
+    f.api.user = { storagePath: () => dir };
+    return new XiaomiHub2BLEPlatform(f.platform.log, f.platform.config, f.api);
+  };
+  const base = { userId: '1', ssecurity: 'AA==', serviceToken: 'cfg-token', passToken: 'cfg-pass', sensors: [{ name: 'A', did: 'a' }] };
+  const p1 = make(base);
+  assert.equal(p1.cloud.passToken, 'cfg-pass');
+  p1.saveRenewedSession({ userId: '1', ssecurity: 'BB==', serviceToken: 'new-token', passToken: 'new-pass', deviceId: 'DEV' });
+  const file = path.join(dir, 'xiaomi-hub2-ble-session.json');
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  const p2 = make(base);
+  assert.equal(p2.cloud.serviceToken, 'new-token');
+  assert.equal(p2.cloud.passToken, 'new-pass');
+  assert.equal(p2.cloud.deviceId, 'DEV');
+  const p3 = make({ ...base, serviceToken: 'qr-token', passToken: 'qr-pass' });
+  assert.equal(p3.cloud.serviceToken, 'qr-token');
+  assert.equal(p3.cloud.passToken, 'qr-pass');
+  const p4 = make({ ...base, passToken: undefined });
+  assert.equal(p4.cloud.serviceToken, 'cfg-token');
+  assert.equal(p2.sanitizeLogMessage('x new-token cfg-pass'), 'x [REDACTED] [REDACTED]');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
